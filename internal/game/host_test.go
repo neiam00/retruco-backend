@@ -19,9 +19,33 @@ import (
 )
 
 type memoryRepository struct {
-	mu       sync.Mutex
-	payloads map[string][]byte
-	fail     bool
+	mu          sync.Mutex
+	payloads    map[string][]byte
+	appearances map[string]store.Appearance
+	fail        bool
+}
+
+func (repository *memoryRepository) Appearance(_ context.Context, userID string) (*store.Appearance, error) {
+	repository.mu.Lock()
+	defer repository.mu.Unlock()
+	value, found := repository.appearances[userID]
+	if !found {
+		return nil, nil
+	}
+	return &value, nil
+}
+
+func (repository *memoryRepository) SaveLobbyAppearance(_ context.Context, code string, payload []byte, userID string, appearance store.Appearance) error {
+	repository.mu.Lock()
+	defer repository.mu.Unlock()
+	if err := repository.saveMatch(code, payload); err != nil {
+		return err
+	}
+	if repository.appearances == nil {
+		repository.appearances = make(map[string]store.Appearance)
+	}
+	repository.appearances[userID] = appearance
+	return nil
 }
 
 func (repository *memoryRepository) CreateMatch(ctx context.Context, code string, payload []byte, members []string) error {

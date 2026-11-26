@@ -24,12 +24,15 @@ type Repository interface {
 	SaveMatch(context.Context, string, []byte, bool, []string) error
 	DeleteLobby(context.Context, string) error
 	ActiveMatches(context.Context) ([][]byte, error)
+	Appearance(context.Context, string) (*store.Appearance, error)
+	SaveLobbyAppearance(context.Context, string, []byte, string, store.Appearance) error
 }
 
 type Seat struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	CPU  bool   `json:"cpu,omitempty"`
+	ID         string            `json:"id"`
+	Name       string            `json:"name"`
+	CPU        bool              `json:"cpu,omitempty"`
+	Appearance *store.Appearance `json:"appearance,omitempty"`
 }
 
 type Chat struct {
@@ -153,6 +156,11 @@ func (h *Host) Restore(ctx context.Context) error {
 		if err := json.Unmarshal(payload, &match); err != nil {
 			return err
 		}
+		for seat, player := range match.Seats {
+			if player.ID != "" && (player.Appearance == nil || !player.Appearance.Valid()) {
+				match.Seats[seat].Appearance = defaultAppearance(seat)
+			}
+		}
 		if match.Recent == nil {
 			match.Recent = map[string]uint64{}
 		}
@@ -255,6 +263,10 @@ func (h *Host) Create(ctx context.Context, user store.User, config rules.Config,
 	if err := validateCPUSeats(config.Players, options.CPUSeats); err != nil {
 		return "", err
 	}
+	owner, err := h.humanSeat(ctx, user, 0)
+	if err != nil {
+		return "", err
+	}
 	options.CPUSeats = append([]int(nil), options.CPUSeats...)
 	for range 10 {
 		generated, err := matchCode()
@@ -274,12 +286,12 @@ func (h *Host) Create(ctx context.Context, user store.User, config rules.Config,
 			Sequence:     1,
 			LastActivity: time.Now(),
 		}
-		match.Seats[0] = Seat{ID: user.ID, Name: user.Name}
+		match.Seats[0] = owner
 		if len(options.CPUSeats) > 0 {
 			for _, seat := range options.CPUSeats {
 				match.Seats[seat] = Seat{
 					ID:   fmt.Sprintf("cpu:%s:%d", generated, seat),
-					Name: fmt.Sprintf("CPU %d", seat), CPU: true,
+					Name: fmt.Sprintf("CPU %d", seat), CPU: true, Appearance: defaultAppearance(seat),
 				}
 			}
 			if err := startWhenFull(match); err != nil {
@@ -360,7 +372,11 @@ func (h *Host) Join(ctx context.Context, code string, user store.User, requested
 			}
 		}
 	}
-	next.Seats[chosen] = Seat{ID: user.ID, Name: user.Name}
+	player, err := h.humanSeat(ctx, user, chosen)
+	if err != nil {
+		return err
+	}
+	next.Seats[chosen] = player
 	if err := startWhenFull(next); err != nil {
 		return err
 	}
@@ -403,6 +419,7 @@ func (h *Host) commit(ctx context.Context, r *room, next *Match) error {
 		return err
 	}
 	r.match = next
+	r.clearChangedSeatPoses(previous, next)
 	if voiceAccessChanged(previous, next) {
 		r.notifyVoiceAccess()
 	}
@@ -465,6 +482,12 @@ func (h *Host) Snapshot(code, userID string, perspective int) (Snapshot, error) 
 // Caller holds r.mu. The returned snapshot owns its mutable view data.
 func snapshotLocked(r *room, code, userID string, perspective int, updating bool) Snapshot {
 	v := snapshotViewLocked(r, code, userID, perspective, updating)
+	for seat, player := range v.Seats {
+		if player.Appearance != nil {
+			appearance := *player.Appearance
+			v.Seats[seat].Appearance = &appearance
+		}
+	}
 	v.Chat = append([]Chat{}, r.match.Chat...)
 	v.Events = copyGameEvents(r.match.Events)
 	v.CantoHistory = copyGameEvents(r.match.CantoHistory)

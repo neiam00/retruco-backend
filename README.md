@@ -57,6 +57,23 @@ Run a single API instance: match ownership and WebSocket subscriptions live in
 that process, while PostgreSQL provides durability across restarts. Scaling to
 multiple instances requires distributed ownership and routing.
 
+### 3D clients
+
+Guests and registered accounts can read and save their wardrobe through
+`GET /api/profile/appearance` and `POST /api/profile/appearance`. The POST
+body contains an `appearance` object with the catalog IDs for `base`, `hair`,
+`hat`, `glasses`, `skin`, and `shirt`. Pass the room `code` when updating an
+occupied waiting seat. The server commits that seat and the profile together,
+and rejects the edit if the match has already started. Snapshots include the
+effective appearance for each occupied seat.
+
+A client requests head movement with `pose=1` on its match WebSocket and
+starts sending after `pose_ready`. Poses use normalized integer yaw and pitch
+from −100 to 100. The server assigns the seat and coalesces transient updates.
+Game state and private señas continue to use the existing per-viewer stream.
+Voice participants use the voice roster's seat and user ID to animate the
+speaker from the audio they receive.
+
 Lobby SSE, game WebSockets, and voice WebSockets share a concurrent connection
 budget of 1,024 per API process and 32 per visitor IP, including all tabs and both
 transport versions. Saturated requests receive HTTP 429 with `Retry-After: 5`.

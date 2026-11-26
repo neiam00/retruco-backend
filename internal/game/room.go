@@ -16,6 +16,9 @@ type room struct {
 	match           *Match
 	listeners       map[chan struct{}]bool
 	voiceListeners  map[chan struct{}]bool
+	poseListeners   map[chan struct{}]bool
+	poses           [4]liveSeatPose
+	poseSequence    uint64
 	connections     map[string]playerConnection
 	controller      string
 	connectionOrder uint64
@@ -31,6 +34,7 @@ func newRoom(match *Match) *room {
 		match:          match,
 		listeners:      make(map[chan struct{}]bool),
 		voiceListeners: make(map[chan struct{}]bool),
+		poseListeners:  make(map[chan struct{}]bool),
 		connections:    make(map[string]playerConnection),
 	}
 	r.updateRoomDeadline(match)

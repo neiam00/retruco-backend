@@ -34,6 +34,14 @@ type streamRepository struct {
 	matches  map[string][]byte
 }
 
+func (*streamRepository) Appearance(context.Context, string) (*store.Appearance, error) {
+	return nil, nil
+}
+
+func (r *streamRepository) SaveLobbyAppearance(ctx context.Context, code string, payload []byte, _ string, _ store.Appearance) error {
+	return r.SaveMatch(ctx, code, payload, false, nil)
+}
+
 func (r *streamRepository) Session(_ context.Context, hash string) (store.Session, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
