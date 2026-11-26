@@ -93,12 +93,27 @@ func TestAccountAndMatchPersistence(t *testing.T) {
 	}
 
 	first := newClient()
+	const wardrobe = "/api/profile/appearance"
+	type appearanceReply struct {
+		Appearance     *store.Appearance `json:"appearance"`
+		SeatAppearance *store.Appearance `json:"seatAppearance"`
+	}
+	var preferred appearanceReply
+	require.Equal(t, http.StatusUnauthorized, request(first, http.MethodGet, wardrobe, nil, nil))
+	require.Equal(t, http.StatusOK, request(first, http.MethodPost, "/api/guest", map[string]string{"name": "Primer invitado"}, nil))
+	require.Equal(t, http.StatusOK, request(first, http.MethodGet, wardrobe, nil, &preferred))
+	assert.Nil(t, preferred.Appearance)
+	guestAppearance := store.Appearance{Base: 2, Hair: 4, Hat: 1, Glasses: 2, Skin: 5, Shirt: 7}
+	require.Equal(t, http.StatusOK, request(first, http.MethodPost, wardrobe, map[string]any{"appearance": guestAppearance}, &preferred))
+	assert.Equal(t, &guestAppearance, preferred.Appearance)
 	username := "test_" + strings.ToLower(rand.Text()[:12])
 	credentials := map[string]string{"username": username, "password": "local-test-password-123"}
 	var account store.User
 	registration := map[string]string{"username": username, "password": credentials["password"], "turnstileToken": "integration-token"}
 	require.Equal(t, http.StatusOK, request(first, http.MethodPost, "/api/register", registration, &account))
 	assert.True(t, account.Registered)
+	require.Equal(t, http.StatusOK, request(first, http.MethodGet, wardrobe, nil, &preferred))
+	assert.Equal(t, &guestAppearance, preferred.Appearance, "registration inherits the authenticated guest wardrobe")
 	var storedHash string
 	require.NoError(t, pool.QueryRow(ctx, `SELECT password_hash FROM users WHERE id=$1`, account.ID).Scan(&storedHash))
 	assert.NotEqual(t, credentials["password"], storedHash)
@@ -111,35 +126,66 @@ func TestAccountAndMatchPersistence(t *testing.T) {
 		"private": true,
 		"config":  rules.Config{Players: 2, Target: 12, FlorRequired: true},
 	}, &created))
+	matchPath := "/api/matches/" + created.Code
+	var waiting game.Snapshot
+	require.Equal(t, http.StatusOK, request(first, http.MethodGet, matchPath, nil, &waiting))
+	assert.Equal(t, &guestAppearance, waiting.Seats[0].Appearance)
+	updatedAppearance := store.Appearance{Base: 1, Hair: 3, Hat: 0, Glasses: 0, Skin: 2, Shirt: 4}
+	edit := func(appearance store.Appearance) map[string]any {
+		return map[string]any{"appearance": appearance, "code": created.Code}
+	}
+	require.Equal(t, http.StatusOK, request(first, http.MethodPost, wardrobe, edit(updatedAppearance), &preferred))
+	assert.Equal(t, &updatedAppearance, preferred.SeatAppearance)
+	invalid := updatedAppearance
+	invalid.Hat = 4
+	require.Equal(t, http.StatusBadRequest, request(first, http.MethodPost, wardrobe, edit(invalid), nil))
+	withNull := map[string]any{"base": nil, "hair": 0, "hat": 0, "glasses": 0, "skin": 0, "shirt": 0}
+	require.Equal(t, http.StatusBadRequest, request(first, http.MethodPost, wardrobe, map[string]any{"appearance": withNull, "code": created.Code}, nil))
 
 	second := newClient()
 	require.Equal(t, http.StatusOK, request(second, http.MethodPost, "/api/guest", map[string]string{"name": "Invitado de prueba"}, nil))
-	require.Equal(t, http.StatusOK, request(second, http.MethodPost, "/api/matches/"+created.Code+"/join", struct{}{}, nil))
+	require.Equal(t, http.StatusConflict, request(second, http.MethodPost, wardrobe, edit(guestAppearance), nil))
+	require.Equal(t, http.StatusOK, request(second, http.MethodPost, wardrobe, map[string]any{"appearance": updatedAppearance}, nil))
+	require.Equal(t, http.StatusOK, request(second, http.MethodPost, matchPath+"/join", struct{}{}, nil))
+	require.Equal(t, http.StatusConflict, request(first, http.MethodPost, wardrobe, edit(guestAppearance), nil))
+	require.Equal(t, http.StatusOK, request(first, http.MethodGet, wardrobe, nil, &preferred))
+	assert.Equal(t, &updatedAppearance, preferred.Appearance, "rejected seat edit must leave profile untouched")
+	var savedMatch game.Match
+	require.NoError(t, pool.QueryRow(ctx, `SELECT payload FROM matches WHERE code=$1`, created.Code).Scan(&savedMatch))
+	require.NotNil(t, savedMatch.State)
+	assert.Equal(t, &updatedAppearance, savedMatch.Seats[0].Appearance)
+	assert.Equal(t, &updatedAppearance, savedMatch.Seats[1].Appearance, "explicit matching appearances are allowed")
 
 	// Voice authorizes speaking from room membership, not client-provided SDP.
 	spectator := newClient()
-	require.Equal(t, http.StatusOK, request(spectator, http.MethodPost, "/api/guest", map[string]string{"name": "Oyente"}, nil))
-	joinVoice := func(client *http.Client, code string, canSpeak bool) *websocket.Conn {
+	var listener store.User
+	require.Equal(t, http.StatusOK, request(spectator, http.MethodPost, "/api/guest", map[string]string{"name": "Oyente"}, &listener))
+	type voiceSeat struct {
+		ID       string `json:"id"`
+		CanSpeak bool   `json:"canSpeak"`
+		Seat     *int   `json:"seat"`
+		UserID   string `json:"userID"`
+	}
+	joinVoice := func(client *http.Client, code string, canSpeak bool, seat *int, userID string) *websocket.Conn {
 		conn, _, dialErr := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpServer.URL, "http")+"/api/matches/"+code+"/voice", &websocket.DialOptions{
 			HTTPClient: client, HTTPHeader: http.Header{"Origin": []string{origin}},
 		})
 		require.NoError(t, dialErr)
 		t.Cleanup(func() { _ = conn.CloseNow() })
 		var welcome struct {
-			Type string `json:"type"`
-			Self struct {
-				ID       string `json:"id"`
-				CanSpeak bool   `json:"canSpeak"`
-			} `json:"self"`
+			Type string    `json:"type"`
+			Self voiceSeat `json:"self"`
 		}
 		require.NoError(t, wsjson.Read(ctx, conn, &welcome))
 		require.Equal(t, "welcome", welcome.Type)
 		require.NotEmpty(t, welcome.Self.ID)
 		assert.Equal(t, canSpeak, welcome.Self.CanSpeak)
+		assert.Equal(t, seat, welcome.Self.Seat)
+		assert.Equal(t, userID, welcome.Self.UserID)
 		return conn
 	}
-	playerVoice := joinVoice(first, created.Code, true)
-	listenerVoice := joinVoice(spectator, created.Code, false)
+	playerVoice := joinVoice(first, created.Code, true, new(0), account.ID)
+	listenerVoice := joinVoice(spectator, created.Code, false, nil, "")
 	var openRoom struct {
 		Code string `json:"code"`
 	}
@@ -148,7 +194,17 @@ func TestAccountAndMatchPersistence(t *testing.T) {
 		"config":  rules.Config{Players: 2, Target: 12},
 		"options": game.RoomOptions{SpectatorsCanSpeak: true},
 	}, &openRoom))
-	speakerVoice := joinVoice(spectator, openRoom.Code, true)
+	speakerVoice := joinVoice(spectator, openRoom.Code, true, nil, "")
+	require.Equal(t, http.StatusOK, request(spectator, http.MethodPost, "/api/matches/"+openRoom.Code+"/join", struct{}{}, nil))
+	var roster struct {
+		Type  string      `json:"type"`
+		Peers []voiceSeat `json:"peers"`
+	}
+	require.NoError(t, wsjson.Read(ctx, speakerVoice, &roster))
+	require.Equal(t, "peers", roster.Type, "a seat change keeps an already-authorized voice connection open")
+	require.Len(t, roster.Peers, 1)
+	assert.Equal(t, new(1), roster.Peers[0].Seat)
+	assert.Equal(t, listener.ID, roster.Peers[0].UserID)
 	require.NoError(t, playerVoice.CloseNow())
 	require.NoError(t, listenerVoice.CloseNow())
 	require.NoError(t, speakerVoice.CloseNow())

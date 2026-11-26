@@ -37,6 +37,15 @@ func (p *Postgres) CreateUser(ctx context.Context, user User, username, hash str
 	return err
 }
 
+// CreateUserFromGuest copies a wardrobe preference into a new account while
+// leaving the original guest and their match history available to that session.
+func (p *Postgres) CreateUserFromGuest(ctx context.Context, user User, username, hash, guestID string) error {
+	_, err := p.pool.Exec(ctx, `INSERT INTO users(id,name,username,password_hash,appearance)
+		VALUES($1,$2,$3,$4,(SELECT appearance FROM users WHERE id=$5 AND username IS NULL))`,
+		user.ID, user.Name, username, hash, guestID)
+	return err
+}
+
 func (p *Postgres) Credentials(ctx context.Context, username string) (User, string, error) {
 	var user User
 	var hash string

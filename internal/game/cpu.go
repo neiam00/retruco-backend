@@ -110,6 +110,7 @@ func (h *Host) ConnectPlayer(code, userID, connectionID string, cpuVersions ...i
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		delete(r.connections, connectionID)
+		r.clearConnectionPoses(connectionID)
 		if r.match != nil {
 			if !r.hasConnectedPlayer(r.match) && activeMatch(r.match) && r.match.State != nil {
 				r.recovering = true

@@ -36,12 +36,15 @@ import (
 
 type Repository interface {
 	CreateUser(context.Context, store.User, string, string) error
+	CreateUserFromGuest(context.Context, store.User, string, string, string) error
 	Credentials(context.Context, string) (store.User, string, error)
 	CreateSession(context.Context, string, string, time.Time) error
 	Session(context.Context, string) (store.Session, error)
 	DeleteSession(context.Context, string) error
 	History(context.Context, string) ([]store.HistoryEntry, error)
 	Statistics(context.Context, string) (store.Statistics, error)
+	Appearance(context.Context, string) (*store.Appearance, error)
+	SaveAppearance(context.Context, string, store.Appearance) error
 }
 
 type Config struct {
@@ -131,9 +134,11 @@ func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID, middleware.Recoverer, s.security)
 	r.Get("/api/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"status": "ok", "rulesVersion": rules.Version, "deploymentNotices": true})
+		writeJSON(w, 200, map[string]any{"status": "ok", "rulesVersion": rules.Version, "deploymentNotices": true, "characterPoses": true})
 	})
 	r.Get("/api/session", s.session)
+	r.Get("/api/profile/appearance", s.profileAppearance)
+	r.Post("/api/profile/appearance", s.saveProfileAppearance)
 	r.Post("/api/guest", s.guest)
 	r.Post("/api/register", s.register)
 	r.Get("/api/turnstile", s.turnstileConfig)
@@ -410,7 +415,13 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := store.User{ID: token(), Name: input.Username, Registered: true}
-	if err := s.store.CreateUser(r.Context(), user, input.Username, string(hash)); err != nil {
+	guest, authErr := s.authenticate(r)
+	if authErr == nil && !guest.Registered {
+		err = s.store.CreateUserFromGuest(r.Context(), user, input.Username, string(hash), guest.ID)
+	} else {
+		err = s.store.CreateUser(r.Context(), user, input.Username, string(hash))
+	}
+	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 			fail(w, 409, "Ese nombre de usuario ya está ocupado.")
@@ -587,6 +598,7 @@ func (s *Server) internalError(w http.ResponseWriter, err error) {
 
 func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 	v2 := r.URL.Query().Get("transport") == "2"
+	posesEnabled := r.URL.Query().Get("pose") == "1"
 	user, authErr := s.authenticate(r)
 	if authErr != nil && !v2 {
 		fail(w, 401, "Inicia sesión para continuar.")
@@ -643,11 +655,18 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 	defer disconnect()
 	updates, unsubscribe := s.host.Subscribe(code)
 	defer unsubscribe()
+	var poseUpdates <-chan struct{}
+	if posesEnabled {
+		var unsubscribePoses func()
+		poseUpdates, unsubscribePoses = s.host.SubscribeHeadPoses(code)
+		defer unsubscribePoses()
+	}
 	type message struct {
-		Input       game.Input `json:"input"`
-		Perspective *int       `json:"perspective,omitempty"`
-		Resync      bool       `json:"resync,omitempty"`
-		Disconnect  bool       `json:"disconnect,omitempty"`
+		Input       game.Input      `json:"input"`
+		Perspective *int            `json:"perspective,omitempty"`
+		Resync      bool            `json:"resync,omitempty"`
+		Disconnect  bool            `json:"disconnect,omitempty"`
+		Pose        json.RawMessage `json:"pose,omitempty"`
 	}
 	incoming := make(chan message, 8)
 	// Only inbound application traffic proves the browser is responsive.
@@ -714,6 +733,18 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 	if snapshot(true) != nil {
 		return
 	}
+	var poseTimer *time.Timer
+	var sendPoses <-chan time.Time
+	var lastPoseIDs [4]uint64
+	var lastPoseInput time.Time
+	if posesEnabled {
+		if send(map[string]string{"type": "pose_ready"}) != nil {
+			return
+		}
+		poseTimer = time.NewTimer(game.HeadPoseInterval)
+		defer poseTimer.Stop()
+		sendPoses = poseTimer.C
+	}
 	heartbeat := time.NewTicker(25 * time.Second)
 	defer heartbeat.Stop()
 	for {
@@ -738,7 +769,49 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 			if snapshot(false) != nil {
 				return
 			}
+		case <-poseUpdates:
+			// Coalesce bursts and skip superseded orientations for slow readers.
+			if sendPoses == nil {
+				poseTimer.Reset(game.HeadPoseInterval)
+				sendPoses = poseTimer.C
+			}
+		case <-sendPoses:
+			sendPoses = nil
+			current, err := s.authenticate(r)
+			if err != nil || current.ID != user.ID {
+				return
+			}
+			for seat, pose := range s.host.HeadPoses(code) {
+				if pose.ID == 0 || pose.ID <= lastPoseIDs[seat] {
+					continue
+				}
+				lastPoseIDs[seat] = pose.ID
+				if send(struct {
+					Type string `json:"type"`
+					game.SeatPose
+				}{Type: "pose", SeatPose: pose}) != nil {
+					return
+				}
+			}
 		case msg := <-incoming:
+			if msg.Pose != nil {
+				if !posesEnabled || msg.Input != (game.Input{}) || msg.Perspective != nil || msg.Resync || msg.Disconnect {
+					continue
+				}
+				now := time.Now()
+				if now.Sub(lastPoseInput) < game.HeadPoseInterval {
+					continue
+				}
+				lastPoseInput = now
+				current, err := s.authenticate(r)
+				if err != nil || current.ID != user.ID {
+					return
+				}
+				if position, valid := decodeHeadPose(msg.Pose); valid {
+					s.host.SetHeadPose(code, user.ID, connectionID, position)
+				}
+				continue
+			}
 			// Recheck the session for each incoming action, so logout revokes it.
 			current, err := s.authenticate(r)
 			if err != nil || current.ID != user.ID {

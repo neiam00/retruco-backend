@@ -61,7 +61,7 @@ func TestStatisticsCountLifetimeResultsAndSeparateCPUAndPartnerIdentities(t *tes
 }
 
 func TestRematchKeepsEveryPlayersPreviousResultAcrossRestart(t *testing.T) {
-	pool, _ := migrationDatabase(t, 2)
+	pool, _ := migrationDatabase(t, 3)
 	repository := store.New(pool)
 	players := []store.User{{ID: "ana", Name: "Ana"}, {ID: "beto", Name: "Beto"}}
 	for _, user := range players {

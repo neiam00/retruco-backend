@@ -76,6 +76,13 @@ func (r *gatedRepository) SaveMatch(ctx context.Context, code string, payload []
 	return r.memoryRepository.SaveMatch(ctx, code, payload, finished, members)
 }
 
+func (r *gatedRepository) SaveLobbyAppearance(ctx context.Context, code string, payload []byte, userID string, appearance store.Appearance) error {
+	if err := r.wait(ctx, "appearance", code); err != nil {
+		return err
+	}
+	return r.memoryRepository.SaveLobbyAppearance(ctx, code, payload, userID, appearance)
+}
+
 func (r *gatedRepository) DeleteLobby(ctx context.Context, code string) error {
 	if err := r.wait(ctx, "delete", code); err != nil {
 		return err

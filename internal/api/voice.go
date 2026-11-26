@@ -34,6 +34,8 @@ type voicePeer struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
 	CanSpeak bool   `json:"canSpeak"`
+	Seat     *int   `json:"seat,omitempty"`
+	UserID   string `json:"userID,omitempty"`
 }
 
 type voiceMessage struct {
@@ -92,16 +94,10 @@ func (hub *voiceHub) join(code string, member *voiceMember, servers []iceServer)
 	}
 	member.replaced = make(chan struct{})
 	room[member.peer.ID] = member
-	peers := make([]voicePeer, 0, len(room))
-	for _, peer := range room {
-		peers = append(peers, peer.peer)
-	}
-	deliverVoice(member, voiceMessage{Type: "welcome", Self: &member.peer, Peers: peers, ICEServers: servers})
-	for _, peer := range room {
-		if peer != member {
-			deliverVoice(peer, voiceMessage{Type: "peers", Peers: peers})
-		}
-	}
+	peers := voiceRoster(room)
+	self := member.peer
+	deliverVoice(member, voiceMessage{Type: "welcome", Self: &self, Peers: peers, ICEServers: servers})
+	broadcastVoiceRoster(room, peers, member)
 }
 
 func (hub *voiceHub) leave(code, id string) {
@@ -116,12 +112,49 @@ func (hub *voiceHub) leave(code, id string) {
 		delete(hub.rooms, code)
 		return
 	}
-	peers := make([]voicePeer, 0, len(room))
-	for _, member := range room {
-		peers = append(peers, member.peer)
+	broadcastVoiceRoster(room, voiceRoster(room), nil)
+}
+
+func (hub *voiceHub) setSeat(code, id string, seat int) {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	room := hub.rooms[code]
+	member := room[id]
+	if member == nil {
+		return
 	}
+	previous := -1
+	if member.peer.Seat != nil {
+		previous = *member.peer.Seat
+	}
+	if seat != previous {
+		member.setSeat(seat)
+		broadcastVoiceRoster(room, voiceRoster(room), nil)
+	}
+}
+
+func (member *voiceMember) setSeat(seat int) {
+	if seat < 0 {
+		member.peer.Seat, member.peer.UserID = nil, ""
+		return
+	}
+	member.peer.Seat, member.peer.UserID = &seat, member.userID
+}
+
+// Roster callers hold hub.mu. Copying peer values keeps queued rosters immutable.
+func voiceRoster(room map[string]*voiceMember) []voicePeer {
+	peers := make([]voicePeer, 0, len(room))
+	for _, peer := range room {
+		peers = append(peers, peer.peer)
+	}
+	return peers
+}
+
+func broadcastVoiceRoster(room map[string]*voiceMember, peers []voicePeer, exclude *voiceMember) {
 	for _, member := range room {
-		deliverVoice(member, voiceMessage{Type: "peers", Peers: peers})
+		if member != exclude {
+			deliverVoice(member, voiceMessage{Type: "peers", Peers: peers})
+		}
 	}
 }
 
@@ -154,7 +187,7 @@ func (s *Server) voiceSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code := strings.ToUpper(chi.URLParam(r, "code"))
-	canSpeak, err := s.host.VoiceAccess(code, user.ID)
+	_, err := s.host.VoiceAccess(code, user.ID)
 	if err != nil {
 		fail(w, http.StatusNotFound, "No encontramos esa mesa.")
 		return
@@ -171,7 +204,7 @@ func (s *Server) voiceSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	// Credential issuance can take several seconds; recheck room access before
 	// registering a peer, in case the user left or changed seats meanwhile.
-	canSpeak, updates, unsubscribe, err := s.host.SubscribeVoiceAccess(code, user.ID)
+	seat, canSpeak, updates, unsubscribe, err := s.host.SubscribeVoicePosition(code, user.ID)
 	if err != nil {
 		fail(w, http.StatusNotFound, "No encontramos esa mesa.")
 		return
@@ -193,6 +226,7 @@ func (s *Server) voiceSocket(w http.ResponseWriter, r *http.Request) {
 		peer:   voicePeer{ID: rand.Text(), Name: user.Name, CanSpeak: canSpeak},
 		userID: user.ID, inbox: make(chan voiceMessage, 128), cancel: cancel,
 	}
+	member.setSeat(seat)
 	s.voice.join(code, member, servers)
 	defer s.voice.leave(code, member.peer.ID)
 	incoming := make(chan voiceMessage, 8)
@@ -220,8 +254,9 @@ func (s *Server) voiceSocket(w http.ResponseWriter, r *http.Request) {
 			_ = conn.Close(websocket.StatusPolicyViolation, "Sesión de voz finalizada.")
 			return false
 		}
-		canSpeak, accessErr := s.host.VoiceAccess(code, user.ID)
-		// Rejoin after a seat change, so every peer gets fresh permissions.
+		seat, canSpeak, accessErr := s.host.VoicePosition(code, user.ID)
+		// A permission change requires renegotiation. An ordinary seat change
+		// updates the roster in place, preserving the audio connection.
 		if accessErr != nil {
 			_ = conn.Close(websocket.StatusPolicyViolation, "La mesa se cerró.")
 			return false
@@ -230,6 +265,7 @@ func (s *Server) voiceSocket(w http.ResponseWriter, r *http.Request) {
 			_ = conn.Close(websocket.StatusServiceRestart, "Cambió tu permiso de voz.")
 			return false
 		}
+		s.voice.setSeat(code, member.peer.ID, seat)
 		return true
 	}
 	const heartbeatInterval = 25 * time.Second
